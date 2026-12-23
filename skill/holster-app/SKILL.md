@@ -7,7 +7,7 @@ description: Use when making a new app, or adapting an existing one, so it shows
 
 Holster is a Windows 11 dock that lives on the right screen edge as a slim frosted tab. Hovering it opens a column of app tiles; hovering a tile shows that app's **preview** to the left of the dock; clicking a tile **opens** the app. Holster is only the frame. Each app decides its icon, its color, its preview and how it opens, through one small manifest.
 
-This file is everything you need: the contract, the required stack, the design language with real values, the taste rules, and how to ship each build. Holster itself and its example app (`examples/hello-holster`) follow all of it.
+This file is everything you need (plus two source files to copy, in `unload/`): the contract, the required stack, the design language with real values, the taste rules, and how to ship each build. Holster itself and its example app (`examples/hello-holster`) follow all of it.
 
 ## Checklist
 
@@ -17,8 +17,9 @@ This file is everything you need: the contract, the required stack, the design l
 4. Panel apps: answer `POST /holster/open` fast, then slide your panel out. Window apps: be single-instance.
 5. Optional: `POST` an `activity` signal to Holster when something meaningful happens.
 6. Optional: show a notification when something needs the user now (1.8), and hear back on `notify.url`.
-7. Check your app in Holster's Settings, Apps: no error, no warnings, status "Running".
-8. Finish every round of changes with a new version and a release build, and tell the user the installer's full path (5).
+7. Tauri apps: unload the hidden webview, from the first version (1.11).
+8. Check your app in Holster's Settings, Apps: no error, no warnings, status "Running".
+9. Finish every round of changes with a new version and a release build, and tell the user the installer's full path (5).
 
 ---
 
@@ -323,6 +324,31 @@ fn write_manifest(port: u16) -> anyhow::Result<()> {
 ```
 
 `examples/hello-holster` in the Holster repo is a complete, dependency-free example: an on-disk live-clock preview that follows the running state and resizes itself at runtime, a std HTTP health route, `window` mode, a Space-key signal, and notifications (`N` for one that goes away by itself, `Shift+N` for one that stays; Snooze really snoozes).
+
+### 1.11 Unloading when hidden
+
+**Every new Tauri app does this from the start.** A hidden webview costs six WebView2 processes and 150 to 250 MB, all day, for a panel that's open a minute at a time. A Tauri app in Holster lets go of it: ten minutes after its panel or window closes, it destroys the window, and builds it again on the next open (about half a second). The backend goes on without it.
+
+[`unload/page.rs`](unload/page.rs) and [`unload/page.ts`](unload/page.ts) next to this file do the work; copy them as they are to `src-tauri/src/page.rs` and `src/lib/page.ts`. Then:
+
+- **Build the window in one place.** `Config::attach` does everything a new window needs (material, corners, subclass, event handlers, permissions), because it runs every time, on the window thread. Never keep an `HWND` or a `WebviewWindow` anywhere it can outlive the window; forget it in `detach`.
+- **Show through `Page::with`, hide with `Page::rest`.** `with` builds the window if it's gone, then runs your show code on its own thread.
+- **Send events through `Page::tell`** when they lead to an open (the tray's Settings, "open this item"): they wait until the page listens. Wrap the page's `listen` calls in `registered`.
+- **Start the page with `startPage`**: `start` loads its data (with whatever the last page kept), `rest` answers `{ busy: true }` or `{ state }`. Busy means anything only the page has: a recording, something playing, an unsaved edit, an undo history. Read the shell's state only after `start`, so an open that's under way isn't missed.
+- **Keep the app alive without windows**: in `RunEvent::ExitRequested { code: None, api, .. }`, call `api.prevent_exit()`.
+- **Load early when the cursor is on the tile**: on the preview's `show` message, `POST` to a `/holster/wake` route of your own that calls `Page::wake`, with no body.
+
+What tends to go wrong:
+
+- **Coming back to a different place.** If the panel used to reopen on the same item, search or draft, that lived in the page: return it from `rest`, bring it back in `start`.
+- **A panel sized by its content** measures an empty page first and folds up. Don't report a height until the data is in.
+- **Native child windows** (a video view) die with their parent. In `detach`, move them out with `SetParent(hwnd, HWND_MESSAGE)`; in `attach`, back into the new window.
+- **A second webview** (an overlay, an indicator) keeps the whole WebView2 process group alive. Give it a `Page` of its own, with `ask: false` if it keeps nothing.
+- **Work the backend hands to the page** (an MCP tool that edits in the UI) finds nobody there: call `Page::wake` first and wait until the page is ready.
+
+Before shipping, run a build with its own `identifier` and `HOLSTER_UNLOAD_SECS=2`, away from the installed app, and check: no `msedgewebview2.exe` children left once hidden; it opens from the tile, the tray (Settings too), the shortcut and a second launch; what was on screen is back; each busy case really keeps it loaded; Quit works while it's unloaded.
+
+Don't unload a page that has to keep working while hidden (it plays sounds, or holds live sessions); ask WebView2 for its low memory level instead (`SetMemoryUsageTargetLevel`). `HOLSTER_UNLOAD_SECS=2` shortens the wait for tests.
 
 ---
 
